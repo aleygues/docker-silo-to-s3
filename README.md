@@ -6,7 +6,7 @@ The image has been thought to be used on a Docker Swarm infrastructure (but shou
 
 All stacks deployed **on the same node** presenting **labels** described bellow will be handled. Dump process runs every 15 minutes (cannot be customized yet).
 
-For each labeled Silo container, all its buckets (or only the ones listed in the `fr.aleygues.silodump.buckets` label) are copied object by object to the remote S3 bucket, under a dated folder: `silodump_<prefix>_<yyyy-MM-dd_HH-mm-ss>/<bucket>/<object>`. Old dump folders are deleted on the remote bucket according to the retention.
+For each labeled Silo container, all its buckets (or only the ones listed in the `fr.aleygues.silodump.buckets` label) are zipped and uploaded to the remote S3 bucket as a dated archive: `silodump_<prefix>_<yyyy-MM-dd_HH-mm-ss>/<bucket>.zip` (object keys are kept as entry names inside the archive). Old dump archives are deleted on the remote bucket according to the retention.
 
 ## Deploy the stack
 
@@ -61,7 +61,7 @@ Silo credentials are read from the `fr.aleygues.silodump.accessKey` / `fr.aleygu
 
 ## Check if it's working
 
-You should wait for the next 15 minutes tick (HH:00, HH:15, ...), and the logs of the dump service, then check the generated dump folder in the remote bucket.
+You should wait for the next 15 minutes tick (HH:00, HH:15, ...), and the logs of the dump service, then check the generated dump archive (`silodump_<prefix>_<date>/<bucket>.zip`) in the remote bucket.
 
 ## Good practices
 

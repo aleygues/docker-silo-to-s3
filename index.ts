@@ -1,10 +1,11 @@
 import { exec } from "child_process";
+import { PassThrough, Readable } from "stream";
 import { format, subDays } from "date-fns";
 import { CronJob } from "cron";
+import archiver from "archiver";
+import { Upload } from "@aws-sdk/lib-storage";
 import {
   S3Client,
-  PutObjectCommand,
-  PutObjectCommandInput,
   ListObjectsV2Command,
   ListObjectsV2CommandInput,
   ListBucketsCommand,
@@ -271,7 +272,7 @@ async function dump() {
 
       const pushed = await pushSiloDump(sourceS3, container, routinePrefix);
       console.log(
-        `Dump of container ${container.id} has been pushed (${pushed} object(s)), cleaning`,
+        `Dump of container ${container.id} has been pushed (${pushed} archive(s)), cleaning`,
       );
 
       try {
@@ -356,7 +357,7 @@ async function listBucketObjects(
   return keys;
 }
 
-// copy all objects of the silo buckets to the remote bucket under routinePrefix
+// zip all objects of each silo bucket and push one archive per bucket to the remote bucket under routinePrefix
 async function pushSiloDump(
   sourceS3: S3Client,
   container: SiloContainer,
@@ -373,46 +374,109 @@ async function pushSiloDump(
     const keys = await listBucketObjects(sourceS3, bucket);
     console.log(`Bucket ${bucket}: ${keys.length} object(s) found`);
 
-    for (const key of keys) {
-      try {
-        const object = await sourceS3.send(
-          new GetObjectCommand({ Bucket: bucket, Key: key }),
-        );
-        const body = await object.Body?.transformToByteArray();
-        if (!body) {
-          throw new Error(`Empty body for ${bucket}/${key}`);
-        }
-
-        const bucketParams: PutObjectCommandInput = {
-          Bucket: process.env.S3_BUCKET_NAME,
-          Key: `${routinePrefix}${bucket}/${key}`,
-          Body: body,
-        };
-
-        const result = await s3?.send(new PutObjectCommand(bucketParams));
-
-        if (
-          !result ||
-          (result.$metadata.httpStatusCode &&
-            result.$metadata.httpStatusCode > 299)
-        ) {
-          throw new Error();
-        }
-        pushed++;
-      } catch (e) {
-        failed++;
-        console.error(`Unable to push ${bucket}/${key}`, e);
-      }
+    try {
+      await pushBucketZip(
+        sourceS3,
+        bucket,
+        keys,
+        `${routinePrefix}${bucket}.zip`,
+      );
+      pushed++;
+    } catch (e) {
+      failed++;
+      console.error(`Unable to push zip archive for bucket ${bucket}`, e);
     }
   }
 
   if (failed) {
     console.warn(
-      `Dump of container ${container.id.slice(0, 12)}: ${failed} object(s) could not be pushed`,
+      `Dump of container ${container.id.slice(0, 12)}: ${failed} bucket archive(s) could not be pushed`,
     );
   }
 
   return pushed;
+}
+
+// zip all objects of a bucket (object keys are kept as entry names inside the
+// archive) and upload the archive to the remote bucket
+async function pushBucketZip(
+  sourceS3: S3Client,
+  bucket: string,
+  keys: string[],
+  remoteKey: string,
+): Promise<void> {
+  if (!s3) {
+    throw new Error(`Remote S3 client is not configured`);
+  }
+
+  const archive = archiver("zip", { zlib: { level: 9 } });
+  const output = new PassThrough();
+  archive.pipe(output);
+
+  // archiver emits "entry" once an appended entry has been fully written:
+  // wait for it before appending the next object so that at most one object
+  // stream is held in memory at a time
+  let entryResolve: (() => void) | null = null;
+  let archiveError: Error | null = null;
+  archive.on("entry", () => {
+    entryResolve?.();
+    entryResolve = null;
+  });
+  archive.on("error", (err: Error) => {
+    archiveError = err;
+    output.destroy(err);
+    entryResolve?.();
+    entryResolve = null;
+  });
+
+  let zipped = 0;
+  let failed = 0;
+  for (const key of keys) {
+    try {
+      const object = await sourceS3.send(
+        new GetObjectCommand({ Bucket: bucket, Key: key }),
+      );
+      if (!object.Body) {
+        throw new Error(`Empty body for ${bucket}/${key}`);
+      }
+
+      const entryDone = new Promise<void>((resolve) => {
+        entryResolve = resolve;
+      });
+      archive.append(object.Body as Readable, { name: key });
+      await entryDone;
+      if (archiveError) {
+        throw archiveError;
+      }
+      zipped++;
+    } catch (e) {
+      failed++;
+      console.error(`Unable to add ${bucket}/${key} to the archive`, e);
+    }
+  }
+
+  try {
+    await archive.finalize();
+  } catch {
+    // the error is already reported through the "error" listener
+  }
+  if (archiveError) {
+    throw archiveError;
+  }
+
+  const upload = new Upload({
+    client: s3,
+    params: {
+      Bucket: process.env.S3_BUCKET_NAME,
+      Key: remoteKey,
+      Body: output,
+    },
+  });
+  await upload.done();
+
+  console.log(
+    `Archive s3://${process.env.S3_BUCKET_NAME}/${remoteKey} pushed (${zipped} object(s) zipped, ${failed} skipped)`,
+  );
 }
 
 // list all remote object keys (paginated)
