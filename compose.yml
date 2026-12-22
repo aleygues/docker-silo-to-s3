@@ -1,0 +1,41 @@
+services:
+  silodump:
+    build: .
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    env_file:
+      - .env
+  silo:
+    image: pgsty/silo:latest
+    ports:
+      - 9010:9000
+      - 9011:9001
+    environment:
+      MINIO_ROOT_USER: siloadmin
+      MINIO_ROOT_PASSWORD: silosupersecret
+    command: server /data --console-address ":9001"
+    labels:
+      - fr.aleygues.silodump
+      - fr.aleygues.silodump.endpoint=http://silo:9000
+      - fr.aleygues.silodump.prefix=testsilo
+      - fr.aleygues.silodump.frequency=daily
+      - fr.aleygues.silodump.daysRetention=7
+    healthcheck:
+      test: ["CMD", "mcli", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  s3:
+    image: pgsty/silo:latest
+    ports:
+      - 19000:9000
+      - 19001:9001
+    environment:
+      MINIO_ROOT_USER: silodump
+      MINIO_ROOT_PASSWORD: supersecret
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "mcli", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
