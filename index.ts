@@ -1,23 +1,27 @@
 import { exec } from "child_process";
-import { PassThrough, Readable } from "stream";
 import { format, subDays } from "date-fns";
 import { CronJob } from "cron";
-import archiver from "archiver";
+import fs from "fs";
+import path from "path";
 import { Upload } from "@aws-sdk/lib-storage";
 import {
   S3Client,
   ListObjectsV2Command,
   ListObjectsV2CommandInput,
-  ListBucketsCommand,
-  GetObjectCommand,
   DeleteObjectsCommandInput,
   DeleteObjectsCommand,
 } from "@aws-sdk/client-s3";
 
+const DUMPS_PATH = process.env.DUMPS_PATH || "/dumps";
 const DATETIME_FORMAT = "yyyy-MM-dd_HH-mm-ss";
 const DAILY_FORMAT = "yyyy-MM-dd";
 const HOURLY_FORMAT = "yyyy-MM-dd_HH";
-const SOURCE_REGION = "us-east-1";
+
+// if needed, we should create the dumps folder
+if (!fs.existsSync(DUMPS_PATH)) {
+  console.log(`Dumps folder has been created (${DUMPS_PATH})`);
+  fs.mkdirSync(DUMPS_PATH, { recursive: true });
+}
 
 // prepare remote s3 (backup destination)
 const s3 =
@@ -66,11 +70,8 @@ function sh(command: string, cwd: string) {
 
 type SiloContainer = {
   id: string;
-  endpoint: string;
-  accessKey: string;
-  secretKey: string;
-  buckets: string[];
   prefix: string;
+  buckets: string[];
   frequency: "daily" | "hourly" | "weekly";
   daysRetention: number;
 };
@@ -78,6 +79,16 @@ type SiloContainer = {
 // run the dump routine
 async function dump() {
   console.log(`Starting dump routine`);
+
+  const routineDatetime = new Date().toISOString();
+  const routinePath = path.join(DUMPS_PATH, routineDatetime);
+
+  // clean dumps folder (keep only the most recent one)
+  try {
+    await clearDumpsFolder();
+  } catch {
+    console.error(`Unable to clean dumps folder`);
+  }
 
   // get all containers ids with fr.aleygues.silodump label
   let containersIds: string[] = [];
@@ -118,16 +129,6 @@ async function dump() {
       }
 
       if (
-        typeof labels["fr.aleygues.silodump.endpoint"] !== "string" ||
-        !labels["fr.aleygues.silodump.endpoint"]
-      ) {
-        console.error(
-          `Container ${container.Id} must have silodump.endpoint label`,
-        );
-        continue;
-      }
-
-      if (
         typeof labels["fr.aleygues.silodump.prefix"] !== "string" ||
         !labels["fr.aleygues.silodump.prefix"]
       ) {
@@ -164,46 +165,15 @@ async function dump() {
         continue;
       }
 
-      // credentials come from labels if present, otherwise from the silo
-      // container env (MINIO_ROOT_USER/MINIO_ROOT_PASSWORD, then
-      // MINIO_ACCESS_KEY/MINIO_SECRET_KEY)
-      const env: Record<string, string> = {};
-      for (const entry of container.Config.Env ?? []) {
-        const idx = entry.indexOf("=");
-        if (idx > 0) {
-          env[entry.slice(0, idx)] = entry.slice(idx + 1);
-        }
-      }
-      const accessKey =
-        typeof labels["fr.aleygues.silodump.accessKey"] === "string" &&
-        labels["fr.aleygues.silodump.accessKey"]
-          ? labels["fr.aleygues.silodump.accessKey"]
-          : env["MINIO_ROOT_USER"] || env["MINIO_ACCESS_KEY"];
-      const secretKey =
-        typeof labels["fr.aleygues.silodump.secretKey"] === "string" &&
-        labels["fr.aleygues.silodump.secretKey"]
-          ? labels["fr.aleygues.silodump.secretKey"]
-          : env["MINIO_ROOT_PASSWORD"] || env["MINIO_SECRET_KEY"];
-
-      if (!accessKey || !secretKey) {
-        console.error(
-          `Container ${container.Id} must have silodump.accessKey/silodump.secretKey labels or MINIO_ROOT_USER/MINIO_ROOT_PASSWORD env vars`,
-        );
-        continue;
-      }
-
       containersData.push({
         id: container.Id,
-        endpoint: labels["fr.aleygues.silodump.endpoint"],
-        accessKey,
-        secretKey,
+        prefix,
         buckets: labels["fr.aleygues.silodump.buckets"]
           ? String(labels["fr.aleygues.silodump.buckets"])
               .split(",")
               .map((b: string) => b.trim())
               .filter((b: string) => !!b)
           : [],
-        prefix,
         frequency: labels["fr.aleygues.silodump.frequency"] || "daily",
         daysRetention: labels["fr.aleygues.silodump.daysRetention"]
           ? Number(labels["fr.aleygues.silodump.daysRetention"])
@@ -216,7 +186,7 @@ async function dump() {
     );
     for (const c of containersData) {
       console.log(
-        `  - ${c.id.slice(0, 12)} prefix=${c.prefix} endpoint=${c.endpoint} buckets=${c.buckets.length ? c.buckets.join(",") : "all"} freq=${c.frequency} retention=${c.daysRetention}d`,
+        `  - ${c.id.slice(0, 12)} prefix=${c.prefix} buckets=${c.buckets.length ? c.buckets.join(",") : "all"} freq=${c.frequency} retention=${c.daysRetention}d`,
       );
     }
   } catch (e) {
@@ -251,15 +221,9 @@ async function dump() {
     }
 
     try {
-      const sourceS3 = new S3Client({
-        credentials: {
-          accessKeyId: container.accessKey,
-          secretAccessKey: container.secretKey,
-        },
-        region: SOURCE_REGION,
-        endpoint: container.endpoint,
-        forcePathStyle: true,
-      });
+      if (!fs.existsSync(routinePath)) {
+        fs.mkdirSync(routinePath, { recursive: true });
+      }
 
       const routinePrefix = `silodump_${container.prefix}_${format(
         new Date(),
@@ -270,9 +234,9 @@ async function dump() {
         `Generating dump for container ${container.id.slice(0, 12)} -> s3://${process.env.S3_BUCKET_NAME}/${routinePrefix}`,
       );
 
-      const pushed = await pushSiloDump(sourceS3, container, routinePrefix);
+      const pushed = await pushSiloDump(container, routinePath, routinePrefix);
       console.log(
-        `Dump of container ${container.id} has been pushed (${pushed} archive(s)), cleaning`,
+        `Dump of container ${container.id.slice(0, 12)} has been pushed (${pushed} archive(s)), cleaning`,
       );
 
       try {
@@ -298,93 +262,65 @@ async function dump() {
   }
 }
 
-// list all buckets of the source silo, filtered by the silodump.buckets label if any
-async function listSiloBuckets(
-  sourceS3: S3Client,
-  container: SiloContainer,
-): Promise<string[]> {
-  const result = await sourceS3.send(new ListBucketsCommand({}));
+// list all buckets of the source silo using mcli inside the container,
+// filtered by the silodump.buckets label if any
+async function listSiloBuckets(container: SiloContainer): Promise<string[]> {
+  const output = (await sh(
+    `docker exec ${container.id} mcli ls local/`,
+    ".",
+  )) as string;
 
-  if (
-    !result ||
-    (result.$metadata.httpStatusCode && result.$metadata.httpStatusCode > 299)
-  ) {
-    throw new Error();
+  // parse mcli ls output: lines like "[2024-01-15 10:30:00 UTC]     0B bucketname/"
+  const allBuckets: string[] = [];
+  for (const line of output.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+/);
+    const lastPart = parts[parts.length - 1];
+    const bucketName = lastPart.replace(/\/+$/, "");
+    if (bucketName) {
+      allBuckets.push(bucketName);
+    }
   }
-
-  const buckets =
-    result.Buckets?.map((bucket) => bucket.Name ?? "").filter((b) => !!b) ??
-    [];
 
   if (!container.buckets.length) {
-    return buckets;
+    return allBuckets;
   }
-  return buckets.filter((b) => container.buckets.includes(b));
+  return allBuckets.filter((b) => container.buckets.includes(b));
 }
 
-// list all object keys of a bucket (paginated)
-async function listBucketObjects(
-  sourceS3: S3Client,
-  bucket: string,
-): Promise<string[]> {
-  const keys: string[] = [];
-  let continuationToken: string | undefined = undefined;
-  do {
-    const params: ListObjectsV2CommandInput = {
-      Bucket: bucket,
-      ContinuationToken: continuationToken,
-    };
-    const result = await sourceS3.send(new ListObjectsV2Command(params));
-
-    if (
-      !result ||
-      (result.$metadata.httpStatusCode && result.$metadata.httpStatusCode > 299)
-    ) {
-      throw new Error();
-    }
-
-    for (const content of result.Contents ?? []) {
-      if (content.Key) {
-        keys.push(content.Key);
-      }
-    }
-
-    continuationToken = result.IsTruncated
-      ? result.NextContinuationToken
-      : undefined;
-  } while (continuationToken);
-
-  return keys;
-}
-
-// zip all objects of each silo bucket and push one archive per bucket to the remote bucket under routinePrefix
+// dump all buckets of a silo container using docker exec + mcli mirror + tar,
+// and push one tar.gz archive per bucket to the remote bucket under routinePrefix
 async function pushSiloDump(
-  sourceS3: S3Client,
   container: SiloContainer,
+  routinePath: string,
   routinePrefix: string,
 ): Promise<number> {
-  const buckets = await listSiloBuckets(sourceS3, container);
+  const buckets = await listSiloBuckets(container);
   console.log(
-    `Silo ${container.endpoint}: ${buckets.length} bucket(s) to backup: ${buckets.join(", ")}`,
+    `Silo ${container.id.slice(0, 12)}: ${buckets.length} bucket(s) to backup: ${buckets.join(", ")}`,
   );
 
   let pushed = 0;
   let failed = 0;
   for (const bucket of buckets) {
-    const keys = await listBucketObjects(sourceS3, bucket);
-    console.log(`Bucket ${bucket}: ${keys.length} object(s) found`);
+    const dumpPath = path.join(routinePath, `${bucket}.tar.gz`);
+    const remoteKey = `${routinePrefix}${bucket}.tar.gz`;
 
     try {
-      await pushBucketZip(
-        sourceS3,
-        bucket,
-        keys,
-        `${routinePrefix}${bucket}.zip`,
-      );
+      console.log(`Dumping bucket ${bucket} from container ${container.id.slice(0, 12)}...`);
+      await dumpBucket(container.id, bucket, dumpPath);
+      await pushDump(dumpPath, remoteKey);
       pushed++;
     } catch (e) {
       failed++;
-      console.error(`Unable to push zip archive for bucket ${bucket}`, e);
+      console.error(`Unable to dump bucket ${bucket}`, e);
+    } finally {
+      try {
+        fs.rmSync(dumpPath, { force: true });
+      } catch (e) {
+        console.error(`Unable to delete local dump ${dumpPath}`, e);
+      }
     }
   }
 
@@ -397,86 +333,38 @@ async function pushSiloDump(
   return pushed;
 }
 
-// zip all objects of a bucket (object keys are kept as entry names inside the
-// archive) and upload the archive to the remote bucket
-async function pushBucketZip(
-  sourceS3: S3Client,
+// dump a single bucket using docker exec: mcli mirror to a temp dir inside the
+// container, then tar czf streamed to a local file, then clean up the temp dir
+async function dumpBucket(
+  containerId: string,
   bucket: string,
-  keys: string[],
-  remoteKey: string,
+  localPath: string,
 ): Promise<void> {
+  const tempDir = `/tmp/silodump-${Date.now()}`;
+  await sh(
+    `docker exec ${containerId} sh -c 'mcli mirror local/${bucket} ${tempDir} && tar czf - -C ${tempDir} . && rm -rf ${tempDir}' > "${localPath}"`,
+    ".",
+  );
+}
+
+// upload a local file to the remote S3 bucket
+async function pushDump(localPath: string, remoteKey: string): Promise<void> {
   if (!s3) {
     throw new Error(`Remote S3 client is not configured`);
   }
 
-  const archive = archiver("zip", { zlib: { level: 9 } });
-  const output = new PassThrough();
-  archive.pipe(output);
-
-  // archiver emits "entry" once an appended entry has been fully written:
-  // wait for it before appending the next object so that at most one object
-  // stream is held in memory at a time
-  let entryResolve: (() => void) | null = null;
-  let archiveError: Error | null = null;
-  archive.on("entry", () => {
-    entryResolve?.();
-    entryResolve = null;
-  });
-  archive.on("error", (err: Error) => {
-    archiveError = err;
-    output.destroy(err);
-    entryResolve?.();
-    entryResolve = null;
-  });
-
-  let zipped = 0;
-  let failed = 0;
-  for (const key of keys) {
-    try {
-      const object = await sourceS3.send(
-        new GetObjectCommand({ Bucket: bucket, Key: key }),
-      );
-      if (!object.Body) {
-        throw new Error(`Empty body for ${bucket}/${key}`);
-      }
-
-      const entryDone = new Promise<void>((resolve) => {
-        entryResolve = resolve;
-      });
-      archive.append(object.Body as Readable, { name: key });
-      await entryDone;
-      if (archiveError) {
-        throw archiveError;
-      }
-      zipped++;
-    } catch (e) {
-      failed++;
-      console.error(`Unable to add ${bucket}/${key} to the archive`, e);
-    }
-  }
-
-  try {
-    await archive.finalize();
-  } catch {
-    // the error is already reported through the "error" listener
-  }
-  if (archiveError) {
-    throw archiveError;
-  }
-
+  const fileStream = fs.createReadStream(localPath);
   const upload = new Upload({
     client: s3,
     params: {
       Bucket: process.env.S3_BUCKET_NAME,
       Key: remoteKey,
-      Body: output,
+      Body: fileStream,
     },
   });
   await upload.done();
 
-  console.log(
-    `Archive s3://${process.env.S3_BUCKET_NAME}/${remoteKey} pushed (${zipped} object(s) zipped, ${failed} skipped)`,
-  );
+  console.log(`Archive s3://${process.env.S3_BUCKET_NAME}/${remoteKey} pushed`);
 }
 
 // list all remote object keys (paginated)
@@ -555,4 +443,31 @@ async function clearDumps(
   }
 
   return dumpsToDelete.length;
+}
+
+// clean old local dump folders, keep only the most recent one
+async function clearDumpsFolder() {
+  if (!fs.existsSync(DUMPS_PATH)) {
+    return;
+  }
+
+  const entries = fs.readdirSync(DUMPS_PATH, { withFileTypes: true });
+  const folders = entries
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+
+  // Keep the most recent existing folder (very previous run) and delete older ones
+  const foldersToDelete = folders.slice(0, -1);
+
+  for (const folder of foldersToDelete) {
+    try {
+      fs.rmSync(path.join(DUMPS_PATH, folder), {
+        recursive: true,
+        force: true,
+      });
+    } catch (e) {
+      console.error(`Unable to delete ${folder} in dumps folder`);
+    }
+  }
 }

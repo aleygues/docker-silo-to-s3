@@ -6,7 +6,9 @@ The image has been thought to be used on a Docker Swarm infrastructure (but shou
 
 All stacks deployed **on the same node** presenting **labels** described bellow will be handled. Dump process runs every 15 minutes (cannot be customized yet).
 
-For each labeled Silo container, all its buckets (or only the ones listed in the `fr.aleygues.silodump.buckets` label) are zipped and uploaded to the remote S3 bucket as a dated archive: `silodump_<prefix>_<yyyy-MM-dd_HH-mm-ss>/<bucket>.zip` (object keys are kept as entry names inside the archive). Old dump archives are deleted on the remote bucket according to the retention.
+Dumps are generated using `docker exec` with `mcli mirror` inside the Silo container, then streamed as `.tar.gz` archives — **no network connectivity required** between the dump container and the Silo containers. Only `/var/run/docker.sock` access is needed.
+
+For each labeled Silo container, all its buckets (or only the ones listed in the `fr.aleygues.silodump.buckets` label) are archived as `.tar.gz` and uploaded to the remote S3 bucket as: `silodump_<prefix>_<yyyy-MM-dd_HH-mm-ss>/<bucket>.tar.gz` (object keys are kept as file paths inside the archive). Old dump archives are deleted on the remote bucket according to the retention.
 
 ## Deploy the stack
 
@@ -46,7 +48,6 @@ services:
     # -- starts labels example
     labels:
       - fr.aleygues.silodump
-      - fr.aleygues.silodump.endpoint=http://silo:9000 # endpoint of the silo, as seen from the silodump container
       - fr.aleygues.silodump.prefix= # prefix used to generate dumps
       - fr.aleygues.silodump.buckets= # optional, comma-separated list of buckets to backup (all buckets if empty)
       - fr.aleygues.silodump.frequency=daily # daily or hourly
@@ -57,11 +58,11 @@ services:
         constraints: [node.labels.nodeId == 1] # this is an example
 ```
 
-Silo credentials are read from the `fr.aleygues.silodump.accessKey` / `fr.aleygues.silodump.secretKey` labels if present, otherwise from the container environment (`MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD`, then `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY`).
+No `endpoint`, `accessKey` or `secretKey` labels are needed: the dump is performed via `docker exec` using the `mcli` client already configured inside the Silo container.
 
 ## Check if it's working
 
-You should wait for the next 15 minutes tick (HH:00, HH:15, ...), and the logs of the dump service, then check the generated dump archive (`silodump_<prefix>_<date>/<bucket>.zip`) in the remote bucket.
+You should wait for the next 15 minutes tick (HH:00, HH:15, ...), and the logs of the dump service, then check the generated dump archive (`silodump_<prefix>_<date>/<bucket>.tar.gz`) in the remote bucket.
 
 ## Good practices
 

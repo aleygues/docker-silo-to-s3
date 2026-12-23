@@ -16,7 +16,6 @@ services:
     command: server /data --console-address ":9001"
     labels:
       - fr.aleygues.silodump
-      - fr.aleygues.silodump.endpoint=http://silo:9000
       - fr.aleygues.silodump.prefix=testsilo
       - fr.aleygues.silodump.frequency=daily
       - fr.aleygues.silodump.daysRetention=7
