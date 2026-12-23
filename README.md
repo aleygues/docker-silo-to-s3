@@ -58,7 +58,9 @@ services:
         constraints: [node.labels.nodeId == 1] # this is an example
 ```
 
-No `endpoint`, `accessKey` or `secretKey` labels are needed: the dump is performed via `docker exec` using the `mcli` client already configured inside the Silo container.
+No `endpoint` label is needed: the dump is performed via `docker exec` using the `mcli` client inside the Silo container.
+
+Silo credentials are read from the `fr.aleygues.silodump.accessKey` / `fr.aleygues.silodump.secretKey` labels if present, otherwise from the container environment (`MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD`, then `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY`). They are passed to `mcli` via the `MC_HOST_local` environment variable on each `docker exec` call.
 
 ## Check if it's working
 

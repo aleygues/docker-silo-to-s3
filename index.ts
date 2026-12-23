@@ -71,10 +71,24 @@ function sh(command: string, cwd: string) {
 type SiloContainer = {
   id: string;
   prefix: string;
+  accessKey: string;
+  secretKey: string;
   buckets: string[];
   frequency: "daily" | "hourly" | "weekly";
   daysRetention: number;
 };
+
+// escape a string for safe inclusion in a shell command (single-quote style)
+function shellEscape(str: string): string {
+  return `'${str.replace(/'/g, `'\\''`)}'`;
+}
+
+// build the MC_HOST_local env var value for mcli inside the container
+function buildMcHost(accessKey: string, secretKey: string): string {
+  const encodedAccess = encodeURIComponent(accessKey);
+  const encodedSecret = encodeURIComponent(secretKey);
+  return `http://${encodedAccess}:${encodedSecret}@localhost:9000`;
+}
 
 // run the dump routine
 async function dump() {
@@ -165,9 +179,39 @@ async function dump() {
         continue;
       }
 
+      // credentials come from labels if present, otherwise from the silo
+      // container env (MINIO_ROOT_USER/MINIO_ROOT_PASSWORD, then
+      // MINIO_ACCESS_KEY/MINIO_SECRET_KEY)
+      const env: Record<string, string> = {};
+      for (const entry of container.Config.Env ?? []) {
+        const idx = entry.indexOf("=");
+        if (idx > 0) {
+          env[entry.slice(0, idx)] = entry.slice(idx + 1);
+        }
+      }
+      const accessKey =
+        typeof labels["fr.aleygues.silodump.accessKey"] === "string" &&
+        labels["fr.aleygues.silodump.accessKey"]
+          ? labels["fr.aleygues.silodump.accessKey"]
+          : env["MINIO_ROOT_USER"] || env["MINIO_ACCESS_KEY"];
+      const secretKey =
+        typeof labels["fr.aleygues.silodump.secretKey"] === "string" &&
+        labels["fr.aleygues.silodump.secretKey"]
+          ? labels["fr.aleygues.silodump.secretKey"]
+          : env["MINIO_ROOT_PASSWORD"] || env["MINIO_SECRET_KEY"];
+
+      if (!accessKey || !secretKey) {
+        console.error(
+          `Container ${container.Id} must have silodump.accessKey/silodump.secretKey labels or MINIO_ROOT_USER/MINIO_ROOT_PASSWORD env vars`,
+        );
+        continue;
+      }
+
       containersData.push({
         id: container.Id,
         prefix,
+        accessKey,
+        secretKey,
         buckets: labels["fr.aleygues.silodump.buckets"]
           ? String(labels["fr.aleygues.silodump.buckets"])
               .split(",")
@@ -186,7 +230,7 @@ async function dump() {
     );
     for (const c of containersData) {
       console.log(
-        `  - ${c.id.slice(0, 12)} prefix=${c.prefix} buckets=${c.buckets.length ? c.buckets.join(",") : "all"} freq=${c.frequency} retention=${c.daysRetention}d`,
+        `  - ${c.id.slice(0, 12)} prefix=${c.prefix} buckets=${c.buckets.length ? c.buckets.join(",") : "all"} freq=${c.frequency} retention=${c.daysRetention}d auth=${!!c.accessKey}`,
       );
     }
   } catch (e) {
@@ -265,8 +309,9 @@ async function dump() {
 // list all buckets of the source silo using mcli inside the container,
 // filtered by the silodump.buckets label if any
 async function listSiloBuckets(container: SiloContainer): Promise<string[]> {
+  const mcHost = buildMcHost(container.accessKey, container.secretKey);
   const output = (await sh(
-    `docker exec ${container.id} mcli ls local/`,
+    `docker exec -e MC_HOST_local=${shellEscape(mcHost)} ${container.id} mcli ls local/`,
     ".",
   )) as string;
 
@@ -309,7 +354,7 @@ async function pushSiloDump(
 
     try {
       console.log(`Dumping bucket ${bucket} from container ${container.id.slice(0, 12)}...`);
-      await dumpBucket(container.id, bucket, dumpPath);
+      await dumpBucket(container, bucket, dumpPath);
       await pushDump(dumpPath, remoteKey);
       pushed++;
     } catch (e) {
@@ -336,13 +381,14 @@ async function pushSiloDump(
 // dump a single bucket using docker exec: mcli mirror to a temp dir inside the
 // container, then tar czf streamed to a local file, then clean up the temp dir
 async function dumpBucket(
-  containerId: string,
+  container: SiloContainer,
   bucket: string,
   localPath: string,
 ): Promise<void> {
   const tempDir = `/tmp/silodump-${Date.now()}`;
+  const mcHost = buildMcHost(container.accessKey, container.secretKey);
   await sh(
-    `docker exec ${containerId} sh -c 'mcli mirror local/${bucket} ${tempDir} && tar czf - -C ${tempDir} . && rm -rf ${tempDir}' > "${localPath}"`,
+    `docker exec -e MC_HOST_local=${shellEscape(mcHost)} ${container.id} sh -c 'mcli mirror local/${bucket} ${tempDir} && tar czf - -C ${tempDir} . && rm -rf ${tempDir}' > "${localPath}"`,
     ".",
   );
 }
