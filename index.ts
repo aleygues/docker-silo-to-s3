@@ -278,6 +278,9 @@ async function dump() {
         `Generating dump for container ${container.id.slice(0, 12)} -> s3://${process.env.S3_BUCKET_NAME}/${routinePrefix}`,
       );
 
+      // cleanup any orphaned temp dirs from previous crashed runs
+      await cleanupOrphanedTempDirs(container.id);
+
       const pushed = await pushSiloDump(container, routinePath, routinePrefix);
       console.log(
         `Dump of container ${container.id.slice(0, 12)} has been pushed (${pushed} archive(s)), cleaning`,
@@ -378,19 +381,69 @@ async function pushSiloDump(
   return pushed;
 }
 
-// dump a single bucket using docker exec: mcli mirror to a temp dir inside the
-// container, then tar czf streamed to a local file, then clean up the temp dir
+// clean up orphaned /tmp/silodump-* directories inside a silo container
+// (left behind by previous crashed/interrupted runs)
+async function cleanupOrphanedTempDirs(containerId: string): Promise<void> {
+  try {
+    await sh(
+      `docker exec ${containerId} sh -c 'rm -rf /tmp/silodump-* 2>/dev/null; true'`,
+      ".",
+    );
+  } catch (e) {
+    console.error(
+      `Unable to cleanup orphaned temp dirs in container ${containerId.slice(0, 12)}`,
+      e,
+    );
+  }
+}
+
+// dump a single bucket using docker exec + mcli mirror inside the silo container,
+// then docker cp to bring files into the dump container, then create the tar.gz locally
 async function dumpBucket(
   container: SiloContainer,
   bucket: string,
   localPath: string,
 ): Promise<void> {
   const tempDir = `/tmp/silodump-${Date.now()}`;
+  const localTempDir = path.join(DUMPS_PATH, `tmp-${Date.now()}`);
   const mcHost = buildMcHost(container.accessKey, container.secretKey);
-  await sh(
-    `docker exec -e MC_HOST_local=${shellEscape(mcHost)} ${container.id} sh -c 'mcli mirror local/${bucket} ${tempDir} && tar czf - -C ${tempDir} . && rm -rf ${tempDir}' > "${localPath}"`,
-    ".",
-  );
+
+  try {
+    // 1. mirror bucket to a temp dir inside the silo container
+    await sh(
+      `docker exec -e MC_HOST_local=${shellEscape(mcHost)} ${container.id} mcli mirror local/${bucket} ${tempDir}`,
+      ".",
+    );
+
+    // 2. copy files from the silo container into the dump container
+    fs.mkdirSync(localTempDir, { recursive: true });
+    await sh(
+      `docker cp ${container.id}:${tempDir}/. ${localTempDir}/`,
+      ".",
+    );
+
+    // 3. create the tar.gz locally (tar is available in the dump container)
+    await sh(
+      `tar czf "${localPath}" -C "${localTempDir}" .`,
+      ".",
+    );
+  } finally {
+    // cleanup temp dir inside the silo container
+    try {
+      await sh(`docker exec ${container.id} rm -rf ${tempDir}`, ".");
+    } catch (e) {
+      console.error(
+        `Unable to cleanup temp dir ${tempDir} in container ${container.id.slice(0, 12)}`,
+        e,
+      );
+    }
+    // cleanup local temp dir
+    try {
+      fs.rmSync(localTempDir, { recursive: true, force: true });
+    } catch (e) {
+      console.error(`Unable to cleanup local temp dir ${localTempDir}`, e);
+    }
+  }
 }
 
 // upload a local file to the remote S3 bucket
